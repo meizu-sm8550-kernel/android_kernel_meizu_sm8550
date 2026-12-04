@@ -115,6 +115,14 @@ config LEDS_AW2016
 	  To compile this driver as a module, choose M here: the module
 	  will be called leds-aw2016.
 
+config LEDS_AW2016_AW_LIGHT
+	bool "aw_light interface for AW2016"
+	depends on LEDS_AW2016 && OF
+	help
+	  Enable the /dev/aw2016_led interface used by the Meizu aw_light
+	  HAL to control RGB brightness and breathing effects. When built
+	  as a module, the driver is called leds_aw2016.
+
 config LEDS_BCM6328
 	tristate "LED Support for Broadcom BCM6328"
 	depends on LEDS_CLASS

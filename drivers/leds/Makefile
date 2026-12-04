@@ -16,7 +16,11 @@ obj-$(CONFIG_LEDS_APU)			+= leds-apu.o
 obj-$(CONFIG_LEDS_ARIEL)		+= leds-ariel.o
 obj-$(CONFIG_LEDS_ASIC3)		+= leds-asic3.o
 obj-$(CONFIG_LEDS_AW2013)		+= leds-aw2013.o
+ifeq ($(CONFIG_LEDS_AW2016_AW_LIGHT),y)
+obj-$(CONFIG_LEDS_AW2016)		+= leds_aw2016.o
+else
 obj-$(CONFIG_LEDS_AW2016)		+= leds-aw2016.o
+endif
 obj-$(CONFIG_LEDS_BCM6328)		+= leds-bcm6328.o
 obj-$(CONFIG_LEDS_BCM6358)		+= leds-bcm6358.o
 obj-$(CONFIG_LEDS_BD2802)		+= leds-bd2802.o
