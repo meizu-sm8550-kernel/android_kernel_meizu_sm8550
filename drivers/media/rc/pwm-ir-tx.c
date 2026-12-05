@@ -3,12 +3,14 @@
  * Copyright (C) 2017 Sean Young <sean@mess.org>
  */
 
+#include <linux/clk.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pwm.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <media/rc-core.h>
 
@@ -17,6 +19,10 @@
 
 struct pwm_ir {
 	struct pwm_device *pwm;
+	struct clk *clk;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *active;
+	struct pinctrl_state *sleep;
 	unsigned int carrier;
 	unsigned int duty_cycle;
 };
@@ -42,6 +48,14 @@ static int pwm_ir_set_carrier(struct rc_dev *dev, u32 carrier)
 
 	if (!carrier)
 		return -EINVAL;
+
+	if (pwm_ir->clk) {
+		if (carrier > 37000 && carrier < 39000)
+			carrier = 38000;
+		else if (carrier != 36000)
+			/* Flyme keeps the last carrier for other frequencies. */
+			return 0;
+	}
 
 	pwm_ir->carrier = carrier;
 
@@ -81,19 +95,90 @@ static int pwm_ir_tx(struct rc_dev *dev, unsigned int *txbuf,
 	return count;
 }
 
+static int pwm_ir_tx_clock(struct rc_dev *dev, unsigned int *txbuf,
+			   unsigned int count)
+{
+	struct pwm_ir *pwm_ir = dev->priv;
+	unsigned int i;
+	int ret, sleep_ret;
+
+	ret = clk_set_rate(pwm_ir->clk, pwm_ir->carrier);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(pwm_ir->clk);
+	if (ret)
+		return ret;
+
+	/* Enabling the GP clock programs its M/N divider and resets the duty. */
+	ret = clk_set_duty_cycle(pwm_ir->clk, pwm_ir->duty_cycle, 100);
+	if (ret)
+		goto disable_clk;
+
+	for (i = 0; i < count; i++) {
+		struct pinctrl_state *state = i % 2 ? pwm_ir->sleep : pwm_ir->active;
+		ktime_t end = ktime_add_us(ktime_get(), txbuf[i]);
+		s32 delta;
+
+		ret = pinctrl_select_state(pwm_ir->pinctrl, state);
+		if (ret)
+			break;
+
+		delta = ktime_us_delta(end, ktime_get());
+		if (delta > 0)
+			udelay(delta);
+	}
+
+	sleep_ret = pinctrl_select_state(pwm_ir->pinctrl, pwm_ir->sleep);
+	if (!ret)
+		ret = sleep_ret;
+disable_clk:
+	clk_disable_unprepare(pwm_ir->clk);
+	return ret ? ret : count;
+}
+
+static int pwm_ir_get_clock(struct device *dev, struct pwm_ir *pwm_ir)
+{
+	pwm_ir->clk = devm_clk_get(dev, "gpio-pwm-clk");
+	if (IS_ERR(pwm_ir->clk))
+		return PTR_ERR(pwm_ir->clk);
+
+	pwm_ir->pinctrl = devm_pinctrl_get(dev);
+	if (IS_ERR(pwm_ir->pinctrl))
+		return PTR_ERR(pwm_ir->pinctrl);
+
+	pwm_ir->active = pinctrl_lookup_state(pwm_ir->pinctrl, "ir_active");
+	if (IS_ERR(pwm_ir->active))
+		return PTR_ERR(pwm_ir->active);
+
+	pwm_ir->sleep = pinctrl_lookup_state(pwm_ir->pinctrl, "ir_sleep");
+	if (IS_ERR(pwm_ir->sleep))
+		return PTR_ERR(pwm_ir->sleep);
+
+	return pinctrl_select_state(pwm_ir->pinctrl, pwm_ir->sleep);
+}
+
 static int pwm_ir_probe(struct platform_device *pdev)
 {
 	struct pwm_ir *pwm_ir;
 	struct rc_dev *rcdev;
 	int rc;
 
-	pwm_ir = devm_kmalloc(&pdev->dev, sizeof(*pwm_ir), GFP_KERNEL);
+	pwm_ir = devm_kzalloc(&pdev->dev, sizeof(*pwm_ir), GFP_KERNEL);
 	if (!pwm_ir)
 		return -ENOMEM;
 
-	pwm_ir->pwm = devm_pwm_get(&pdev->dev, NULL);
-	if (IS_ERR(pwm_ir->pwm))
-		return PTR_ERR(pwm_ir->pwm);
+	if (of_property_match_string(pdev->dev.of_node, "clock-names",
+				     "gpio-pwm-clk") >= 0) {
+		rc = pwm_ir_get_clock(&pdev->dev, pwm_ir);
+		if (rc)
+			return dev_err_probe(&pdev->dev, rc,
+					     "failed to set up IR clock and pins\n");
+	} else {
+		pwm_ir->pwm = devm_pwm_get(&pdev->dev, NULL);
+		if (IS_ERR(pwm_ir->pwm))
+			return PTR_ERR(pwm_ir->pwm);
+	}
 
 	pwm_ir->carrier = 38000;
 	pwm_ir->duty_cycle = 50;
@@ -105,7 +190,7 @@ static int pwm_ir_probe(struct platform_device *pdev)
 	rcdev->priv = pwm_ir;
 	rcdev->driver_name = DRIVER_NAME;
 	rcdev->device_name = DEVICE_NAME;
-	rcdev->tx_ir = pwm_ir_tx;
+	rcdev->tx_ir = pwm_ir->clk ? pwm_ir_tx_clock : pwm_ir_tx;
 	rcdev->s_tx_duty_cycle = pwm_ir_set_duty_cycle;
 	rcdev->s_tx_carrier = pwm_ir_set_carrier;
 
