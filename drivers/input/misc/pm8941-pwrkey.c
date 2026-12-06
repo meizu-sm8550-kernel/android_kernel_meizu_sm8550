@@ -9,6 +9,7 @@
 #include <linux/errno.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/log2.h>
@@ -38,6 +39,10 @@
 #define  PON_RESIN_N_SET		BIT(1)
 #define  PON_GEN3_RESIN_N_SET		BIT(6)
 #define  PON_GEN3_KPDPWR_N_SET		BIT(7)
+#define  PON_GEN3_KPDPWR_BARK		BIT(0)
+
+#define BARK_POLL_US			10000
+#define BARK_TIMEOUT_US			1800000
 
 #define PON_PS_HOLD_RST_CTL		0x5a
 #define PON_PS_HOLD_RST_CTL2		0x5b
@@ -82,6 +87,7 @@ struct pm8941_pwrkey {
 	ktime_t last_release_time;
 	bool last_status;
 	bool pull_up;
+	bool use_bark;
 	const struct pm8941_data *data;
 };
 
@@ -187,6 +193,40 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 	return IRQ_HANDLED;
 }
 
+static irqreturn_t pm8941_kpdpwr_bark_irq(int irq, void *data)
+{
+	struct pm8941_pwrkey *pwrkey = data;
+	unsigned int status;
+	int ret, timeout;
+
+	/* S1 bark stays asserted until release or the hardware reset. */
+	timeout = read_poll_timeout(regmap_read, ret,
+				    !ret && !(status & PON_GEN3_KPDPWR_BARK),
+				    BARK_POLL_US, BARK_TIMEOUT_US, false,
+				    pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS,
+				    &status);
+	if (ret)
+		dev_err_ratelimited(pwrkey->dev, "Failed to read bark status: %d\n", ret);
+	else if (timeout)
+		dev_warn_ratelimited(pwrkey->dev, "Power key reset pending\n");
+
+	return IRQ_HANDLED;
+}
+
+static int pm8941_pwrkey_request_irq(struct pm8941_pwrkey *pwrkey)
+{
+	irq_handler_t handler = pm8941_pwrkey_irq;
+	unsigned long flags = IRQF_ONESHOT;
+
+	if (pwrkey->use_bark) {
+		handler = pm8941_kpdpwr_bark_irq;
+		flags |= IRQF_TRIGGER_RISING;
+	}
+
+	return devm_request_threaded_irq(pwrkey->dev, pwrkey->irq, NULL,
+					 handler, flags, pwrkey->data->name, pwrkey);
+}
+
 static int pm8941_pwrkey_sw_debounce_init(struct pm8941_pwrkey *pwrkey)
 {
 	unsigned int val, addr;
@@ -278,10 +318,7 @@ static int pm8941_pwrkey_restore(struct device *dev)
 		return error;
 	}
 
-	error = devm_request_threaded_irq(dev, pwrkey->irq,
-				NULL, pm8941_pwrkey_irq,
-				IRQF_ONESHOT,
-				pwrkey->data->name, pwrkey);
+	error = pm8941_pwrkey_request_irq(pwrkey);
 	if (error) {
 		dev_err(dev, "failed requesting IRQ: %d\n", error);
 		return error;
@@ -373,6 +410,7 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 
 	pwrkey->req_delay = req_delay;
 	pwrkey->pull_up = pull_up;
+	pwrkey->use_bark = of_property_read_bool(pdev->dev.of_node, "qcom,use-bark");
 
 	addr = of_get_address(regmap_node, 0, NULL, NULL);
 	if (!addr) {
@@ -437,10 +475,7 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 			return error;
 	}
 
-	error = devm_request_threaded_irq(&pdev->dev, pwrkey->irq,
-					  NULL, pm8941_pwrkey_irq,
-					  IRQF_ONESHOT,
-					  pwrkey->data->name, pwrkey);
+	error = pm8941_pwrkey_request_irq(pwrkey);
 	if (error) {
 		dev_err(&pdev->dev, "failed requesting IRQ: %d\n", error);
 		return error;
