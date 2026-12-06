@@ -226,6 +226,7 @@ struct battery_chg_dev {
 	struct class			battery_class;
 	struct pmic_glink_client	*client;
 	struct mutex			rw_lock;
+	struct mutex			fcc_lock;
 	struct rw_semaphore		state_sem;
 	struct completion		ack;
 	struct completion		fw_buf_ack;
@@ -253,10 +254,11 @@ struct battery_chg_dev {
 	struct notifier_block		reboot_notifier;
 	u32				thermal_fcc_ua;
 	u32				restrict_fcc_ua;
-	u32				last_fcc_ua;
 	u32				usb_icl_ua;
 	u32				thermal_fcc_step;
 	bool				restrict_chg_en;
+	bool				fcc_configured;
+	bool				charging_paused;
 	/* To track the driver initialization status */
 	bool				initialized;
 	bool				notify_en;
@@ -1135,15 +1137,16 @@ static struct power_supply_desc usb_psy_desc = {
 	.property_is_writeable	= usb_psy_prop_is_writeable,
 };
 
-static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
-					u32 fcc_ua)
+static int battery_chg_apply_fcc(struct battery_chg_dev *bcdev, bool paused)
 {
+	u32 fcc_ua = bcdev->thermal_fcc_ua;
 	int rc;
 
-	if (bcdev->restrict_chg_en) {
-		fcc_ua = min_t(u32, fcc_ua, bcdev->restrict_fcc_ua);
-		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
-	}
+	lockdep_assert_held(&bcdev->fcc_lock);
+	if (paused)
+		fcc_ua = 0;
+	else if (bcdev->restrict_chg_en)
+		fcc_ua = min(fcc_ua, bcdev->restrict_fcc_ua);
 
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
 				BATT_CHG_CTRL_LIM, fcc_ua);
@@ -1151,7 +1154,7 @@ static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 		pr_err("Failed to set FCC %u, rc=%d\n", fcc_ua, rc);
 	} else {
 		pr_debug("Set FCC to %u uA\n", fcc_ua);
-		bcdev->last_fcc_ua = fcc_ua;
+		bcdev->fcc_configured = true;
 	}
 
 	return rc;
@@ -1180,14 +1183,16 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 		fcc_ua = bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX]
 				- (bcdev->thermal_fcc_step * val);
 
+	mutex_lock(&bcdev->fcc_lock);
 	prev_fcc_ua = bcdev->thermal_fcc_ua;
 	bcdev->thermal_fcc_ua = fcc_ua;
 
-	rc = __battery_psy_set_charge_current(bcdev, fcc_ua);
+	rc = battery_chg_apply_fcc(bcdev, bcdev->charging_paused);
 	if (!rc)
 		bcdev->curr_thermal_level = val;
 	else
 		bcdev->thermal_fcc_ua = prev_fcc_ua;
+	mutex_unlock(&bcdev->fcc_lock);
 
 	return rc;
 }
@@ -1362,13 +1367,10 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 */
 	msleep(200);
 
-	if (bcdev->last_fcc_ua) {
-		rc = __battery_psy_set_charge_current(bcdev,
-				bcdev->last_fcc_ua);
-		if (rc < 0)
-			pr_err("Failed to set FCC (%u uA), rc=%d\n",
-				bcdev->last_fcc_ua, rc);
-	}
+	mutex_lock(&bcdev->fcc_lock);
+	if (bcdev->fcc_configured)
+		battery_chg_apply_fcc(bcdev, bcdev->charging_paused);
+	mutex_unlock(&bcdev->fcc_lock);
 
 	if (bcdev->usb_icl_ua) {
 		rc = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
@@ -1718,23 +1720,27 @@ static ssize_t restrict_cur_store(struct class *c, struct class_attribute *attr,
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
-	int rc;
+	int rc = 0;
 	u32 fcc_ua, prev_fcc_ua;
 
-	if (kstrtou32(buf, 0, &fcc_ua) || fcc_ua > bcdev->thermal_fcc_ua)
+	if (kstrtou32(buf, 0, &fcc_ua))
 		return -EINVAL;
 
+	mutex_lock(&bcdev->fcc_lock);
+	if (fcc_ua > bcdev->thermal_fcc_ua) {
+		mutex_unlock(&bcdev->fcc_lock);
+		return -EINVAL;
+	}
 	prev_fcc_ua = bcdev->restrict_fcc_ua;
 	bcdev->restrict_fcc_ua = fcc_ua;
 	if (bcdev->restrict_chg_en) {
-		rc = __battery_psy_set_charge_current(bcdev, fcc_ua);
-		if (rc < 0) {
+		rc = battery_chg_apply_fcc(bcdev, bcdev->charging_paused);
+		if (rc < 0)
 			bcdev->restrict_fcc_ua = prev_fcc_ua;
-			return rc;
-		}
 	}
+	mutex_unlock(&bcdev->fcc_lock);
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t restrict_cur_show(struct class *c, struct class_attribute *attr,
@@ -1753,18 +1759,20 @@ static ssize_t restrict_chg_store(struct class *c, struct class_attribute *attr,
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
 	int rc;
-	bool val;
+	bool val, prev;
 
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+	mutex_lock(&bcdev->fcc_lock);
+	prev = bcdev->restrict_chg_en;
 	bcdev->restrict_chg_en = val;
-	rc = __battery_psy_set_charge_current(bcdev, bcdev->restrict_chg_en ?
-			bcdev->restrict_fcc_ua : bcdev->thermal_fcc_ua);
+	rc = battery_chg_apply_fcc(bcdev, bcdev->charging_paused);
 	if (rc < 0)
-		return rc;
+		bcdev->restrict_chg_en = prev;
+	mutex_unlock(&bcdev->fcc_lock);
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t restrict_chg_show(struct class *c, struct class_attribute *attr,
@@ -1963,30 +1971,13 @@ static ssize_t charging_enabled_store(struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
-	if (val) {
-		/*
-		 * Enable charging, i.e. set the restricted current back to
-		 * the thermal limit and unset the restriction boolean flag.
-		 */
-		rc = __battery_psy_set_charge_current(bcdev,
-				bcdev->thermal_fcc_ua);
-		if (rc < 0)
-			return rc;
-		bcdev->restrict_fcc_ua = bcdev->thermal_fcc_ua;
-		bcdev->restrict_chg_en = 0;
-	} else {
-		/*
-		 * Disable charging, i.e. set the restricted current to zero
-		 * and set the restriction boolean flag.
-		 */
-		rc = __battery_psy_set_charge_current(bcdev, 0 /* 0 uA */);
-		if (rc < 0)
-			return rc;
-		bcdev->restrict_fcc_ua = 0;
-		bcdev->restrict_chg_en = 1;
-	}
+	mutex_lock(&bcdev->fcc_lock);
+	rc = battery_chg_apply_fcc(bcdev, !val);
+	if (!rc)
+		WRITE_ONCE(bcdev->charging_paused, !val);
+	mutex_unlock(&bcdev->fcc_lock);
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t charging_enabled_show(struct class *c,
@@ -1994,9 +1985,8 @@ static ssize_t charging_enabled_show(struct class *c,
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
-	bool val = !bcdev->restrict_chg_en && bcdev->restrict_fcc_ua;
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", !READ_ONCE(bcdev->charging_paused));
 }
 static CLASS_ATTR_RW(charging_enabled);
 
@@ -2065,6 +2055,7 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 		return rc;
 	}
 
+	bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
 	rc = of_property_count_elems_of_size(node, "qcom,thermal-mitigation",
 						sizeof(u32));
 	if (rc <= 0) {
@@ -2132,7 +2123,6 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 	}
 
 	bcdev->num_thermal_levels = len;
-	bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
 
 	return 0;
 }
@@ -2321,6 +2311,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&bcdev->rw_lock);
+	mutex_init(&bcdev->fcc_lock);
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
